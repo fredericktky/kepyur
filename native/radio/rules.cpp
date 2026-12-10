@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace kp {
 
@@ -22,6 +23,16 @@ void merge_pilots(std::vector<Pilot> &list, const std::vector<Pilot> &found) {
       return h.kind == Kind::Hdz && std::fabs(h.hz - a.hz) < 8e6 && h.seen_ms >= a.seen_ms - 60000;
     });
   }), list.end());
+  // ... and so is an HDZero sighting within 25 MHz of a better one of the same minute: that VTX's edge (its signal is
+  // 27 MHz wide, F1 and F2 are 20 apart, and the front end locks on the edge), not a second pilot
+  std::vector<bool> edge(list.size());
+  for (size_t i = 0; i < list.size(); i++)
+    for (const Pilot &h : list)
+      if (list[i].kind == Kind::Hdz && h.kind == Kind::Hdz && std::fabs(h.hz - list[i].hz) < 25e6 &&
+          h.evm_db < list[i].evm_db && std::llabs(h.seen_ms - list[i].seen_ms) < 60000)
+        edge[i] = true;
+  for (size_t i = list.size(); i-- > 0;)
+    if (edge[i]) list.erase(list.begin() + i);
   std::stable_sort(list.begin(), list.end(), [](const Pilot &a, const Pilot &b) {
     if (a.bars() != b.bars()) return a.bars() > b.bars();
     if (a.kind != b.kind) return a.kind == Kind::Hdz;
@@ -66,6 +77,53 @@ double GainControl::update(double rms) {
   const double g = std::clamp(gain_ + std::round(std::clamp(want, -kDown, kUp)), 0.0, max_);
   skip_ = g != gain_;
   return gain_ = g;
+}
+
+void AnalogGain::watch_started(double hz) {
+  if (std::fabs(hz - _hz) <= kSameCarrierHz) return;
+  _c = Carrier();
+  _hz = hz;
+}
+
+bool AnalogGain::watch(const std::complex<float> *iq, size_t n, int64_t t_ms) {
+  Carrier &c = _c;
+  if (t_ms < c.settle_ms) return false;
+  if (c.t0 < 0) c.t0 = t_ms;
+  float s4 = 0, p2 = 0, pw = 0;
+  for (size_t i = 0; i < n; i += kStride) {
+    const float a = iq[i].real() * iq[i].real(), b = iq[i].imag() * iq[i].imag();
+    s4 += a * a + b * b;
+    p2 += (a + b) * (a + b);
+    pw += a + b;
+  }
+  c.s4 += s4, c.p2 += p2, c.pw += pw;
+  c.n += (n + kStride - 1) / kStride;
+  if (t_ms - c.t0 < kWindowMs) return false;
+  c.shape = c.p2 > 0 ? static_cast<float>(c.s4 / c.p2) - 0.75f : 0.f;
+  c.size = c.n ? static_cast<float>(std::sqrt(c.pw / static_cast<double>(c.n))) : 0.f;
+  const bool clipped = c.shape < kClipped && c.size > kClipSize;
+  c.s4 = c.p2 = c.pw = 0, c.n = 0, c.t0 = t_ms;
+  if (!c.low) {
+    c.clipped_n = clipped ? c.clipped_n + 1 : 0;
+    if (c.clipped_n < kClippedWindows) return false;
+    if (c.up_ms >= 0 && t_ms - c.up_ms < kBounceMs) c.margin = std::max(c.margin * 0.5f, kMinMargin);
+    c.clip_size = c.size;
+    c.low = true;
+    changed(t_ms);
+    return true;
+  }
+  c.calm_n = !clipped && c.size * high_over_low() < c.margin * c.clip_size ? c.calm_n + 1 : 0;
+  if (c.calm_n < kUpMs / kWindowMs) return false;
+  c.low = false;
+  c.up_ms = t_ms;
+  changed(t_ms);
+  return true;
+}
+
+void AnalogGain::changed(int64_t t_ms) {
+  _c.settle_ms = t_ms + kSettleMs;
+  _c.clipped_n = _c.calm_n = 0;
+  _c.t0 = -1;
 }
 
 int snr_bars(float snr_db) { return snr_db >= 35 ? 4 : snr_db >= 25 ? 3 : snr_db >= 15 ? 2 : 1; }

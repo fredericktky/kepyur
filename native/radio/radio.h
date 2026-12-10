@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "combine.h"
+#include "blind_spot_repair.h"
 #include "rules.h"
 #include "spectrum.h"
 #include "video.h"
@@ -31,7 +32,9 @@
 #endif
 #if KP_HDZ
 #include "hdz.h"
-#include "detect.h"
+#include "band.h"
+#include "frontend.h"
+#include "mode.h"
 #include "resample.h"
 #include "select.h"
 #endif
@@ -76,11 +79,11 @@ public:
   // watch(). Also clears a 20 MS/s fallback. HDZero sets its rate from the format.
   void set_watch_rate(int rate_sel);
 #if KP_HDZ
-  void set_hdz_format(hdz::Format format);
 #endif
-  // Gain from the next tune on. >= kGainAuto (the default): each system's own way, analog the chip's AGC,
-  // HDZero following the signal level from kGainStart (rules.h GainControl; the chip's AGC steps upset its
-  // equaliser). 0 .. 49: fixed, dB, both systems. < 0: the chip's AGC for both (debug).
+  // Gain from the next tune on. >= kGainAuto (the default): each system's own way, analog a fixed gain that
+  // goes down while the stream is clipped (rules.h AnalogGain), HDZero following the signal level from
+  // kGainStart (rules.h GainControl); the chip's AGC steps upset both. 0 .. 49: fixed, dB, both systems.
+  // < 0: the chip's AGC for both (debug).
   static constexpr double kGainAuto = 999, kGainStart = 12;
   void set_gain(double db);
   // Analog: the comb filter (PictureOpts::comb: one 3-line comb over whole lines, NTSC and PAL), taken at the next
@@ -90,6 +93,9 @@ public:
   // lines at a time, PictureOpts::strips; HDZero kHdzStripRows picture rows), from the next field or frame on.
   // For a sink that puts a strip on the screen at once: through a queue that shows every picture in turn it only costs.
   void set_strips(bool on) { _strips = on; }
+  // Analog: the adapter's DC filter undone on the watched stream (Blind spot repair: blind_spot_repair.h), on by
+  // default. Debug: off to see the picture without it. Takes effect with the next samples.
+  void set_blind_spot_repair(bool on) { _repair.set_wanted(on); }
   // HDZero: how many picture rows a strip has, from the next frame on. kHdzStripRows unless said: 80 lines, 1.9 ms
   // of picture, 9 strips a frame.
   static constexpr int kHdzStripRows = 10;
@@ -244,6 +250,8 @@ private:
   uint64_t _epoch_seen = ~0ull;
   uint32_t _gen_seen = ~0u;  // the stream the watch last had a bank of (~0: none, a reopen sets it so)
   GainControl _agc;          // HDZero's gain follower (here: tune() reads it)
+  AnalogGain _again;         // an analog watch's gain on Auto (tune() reads it too)
+  BlindSpotRepair _repair;   // analog: the adapter's DC filter undone, ahead of the combiner (DSP thread)
   // scan
   std::vector<ScanStep> _plan;
   size_t _step = 0;
@@ -277,6 +285,7 @@ private:
   void on_frame(const Frame &f);
   bool watch_fault(double hz);
   void measure_snr(const std::vector<cf> &iq, double fs);
+  void watch_gain_analog();  // DSP thread: Auto gain, from the bank just unpacked
   void scan_analog(Bank &b);
   void scan_analog_done();
   void unpack(const Bank &b, std::vector<cf> &out, std::vector<cf> *out_b = nullptr);
@@ -339,13 +348,11 @@ private:
   void start_hdz();              // open(): the threads
   void stop_hdz();               // close(), after the DSP thread is gone
   void reset_hdz();              // DSP thread, on a mode change
-  hdz::Format _format_req = hdz::Format::Auto, _format = hdz::Format::Standard;  // writes under _m
-  bool _auto_format = false;  // DSP thread
-  hdz::BandProbe _probe;
-  std::vector<int16_t> _probe_a, _probe_b;
-  uint64_t _probe_seq = 0;
-  int64_t _next_probe = 0, _link_seen = 0;
-  bool detect_hdz(const Bank &b, double hz);
+  // The band the watch's front end is built for (dsp/hdz/band.h): the wide one, until the samples show the narrow
+  // (540p60) while there is no lock. Written by the DSP thread. The mode inside the band is the front end's business.
+  std::atomic<hdz::Band> _band{hdz::Band::Wide};
+  hdz::BandProbe _probe;  // DSP thread
+  bool detect_hdz();      // DSP thread: true when the band changed (the bank in hand is of the watch before)
   int begin_watch_hdz();        // DSP thread: a new HDZero watch, before its tune
   void watch_hdz(Bank &b);
   void tick_hdz(double dt);      // DSP thread, once a second
@@ -358,7 +365,7 @@ private:
   void equalize_loop();
   void decode_hdz_loop();
   // equalizer thread: a frame's picture stream so far, its rows row0 <= r < row1 new (all of them, or a strip) -> decode queue
-  void on_cells(const uint8_t *cells, size_t n, int row0, int row1);
+  void on_cells(const uint8_t *cells, size_t n, const hdz::Mode &mode, int row0, int row1);
   void scan_hdz(Bank &b);
   void scan_hdz_done();
 
@@ -372,7 +379,7 @@ private:
     std::vector<std::complex<float>> y, y_b;  // y_b: antenna B, the same length (empty with one antenna)
     std::vector<int16_t> iq_b;                // antenna B's bank, on its way to its resampler (_bq only)
     uint64_t watch;  // which watch it belongs to (a new one builds a new front end)
-    hdz::Format format;
+    hdz::Band band;
     double shift;    // where the carrier was before the resampler moved it to 0 Hz (the front end's offset)
     Stamps ts;
   };
@@ -405,7 +412,6 @@ private:
   std::atomic<uint64_t> _edropped{0};
   double _eload = 0;  // under _m
   uint64_t _eq_watch = 0;
-  const hdz::PictureLayout *_eq_layout = nullptr;
   Stamps _eq_ts{};    // equalizer thread: the batch in hand's
 
   // decode thread (and the helper it starts): picture streams from the equalizer, one per frame, or per strip of it
@@ -413,8 +419,8 @@ private:
     std::vector<uint8_t> cells;
     Stamps ts;
     uint64_t watch;
-    const hdz::PictureLayout *layout;
-    int row0, row1;  // the picture rows to decode of it
+    const hdz::Mode *mode;  // (mode.h's own: they stay)
+    int row0, row1;  // the picture rows the cells are of: from row0's first
   };
   static constexpr size_t kDecodeQueue = 4;  // frames (in strips: as many rows)
   std::thread _hdecoder;

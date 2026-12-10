@@ -28,7 +28,8 @@ target_include_directories(hdz_dsp PUBLIC dsp/hdz)
 target_compile_options(hdz_dsp PRIVATE -Wall -Wextra)
 
 # ---- radio ----
-set(KEPYUR_RADIO_SOURCES radio/radio.cpp radio/watch_analog.cpp radio/watch_hdz.cpp radio/rules.cpp radio/cores.cpp)
+set(KEPYUR_RADIO_SOURCES radio/radio.cpp radio/watch_analog.cpp radio/watch_hdz.cpp radio/rules.cpp radio/cores.cpp
+    radio/blind_spot_repair.cpp)
 if(KEPYUR_RADIO)
   if(ANDROID)
     include(cmake/libusb_android.cmake)  # libusb from source + a pkg-config file devourer can find
@@ -85,6 +86,12 @@ if(NOT ANDROID)
     add_test(NAME ${t} COMMAND kp_${t}_tests)
     set_tests_properties(${t} PROPERTIES LABELS kp)
   endforeach()
+  # the adapter's DC filter undone, on a carrier put through a model of the chip (fpvDROID's tests)
+  add_executable(kp_dc_tests tests/dc_restore_tests.cpp)
+  target_link_libraries(kp_dc_tests PRIVATE kepyur_dsp)
+  target_compile_options(kp_dc_tests PRIVATE -O2 -Wall -Wextra)
+  add_test(NAME dc COMMAND kp_dc_tests)
+  set_tests_properties(dc PROPERTIES LABELS kp)
   # the radio's rules (no hardware): the list of pilots, what is watched after a scan, USB faults, gain
   add_executable(kp_radio_unit tests/radio_unit.cpp radio/rules.cpp radio/cores.cpp)
   target_include_directories(kp_radio_unit PRIVATE radio)
@@ -111,14 +118,14 @@ if(NOT ANDROID)
   target_link_libraries(hdz_queue PRIVATE hdz_dsp)
   target_compile_options(hdz_queue PRIVATE -O2 -Wall -Wextra)
 
-  add_executable(hdz_format_test tests/hdz_format_test.cpp)
-  target_link_libraries(hdz_format_test PRIVATE hdz_dsp)
-  target_compile_options(hdz_format_test PRIVATE -O2 -Wall -Wextra -UNDEBUG)
-  add_test(NAME hdz_format COMMAND hdz_format_test)
-  set_tests_properties(hdz_format PROPERTIES LABELS kp)
-
-  add_test(NAME hdz_picture COMMAND ${PY} ${T}/check_picture.py $<TARGET_FILE:hdz_replay>)
-  set_tests_properties(hdz_picture PROPERTIES LABELS kp)
+  # fpvDROID's checks of the decoder on its synthetic transmitter (tools/hdz_tx.h): every mode, the last row, a VTX
+  # that changes mode, the status packet's word on the mode
+  add_executable(kp_hdz_tests tests/hdz_tests.cpp)
+  target_include_directories(kp_hdz_tests PRIVATE tools)
+  target_link_libraries(kp_hdz_tests PRIVATE hdz_dsp)
+  target_compile_options(kp_hdz_tests PRIVATE -O2 -Wall -Wextra)
+  add_test(NAME hdz COMMAND kp_hdz_tests)
+  set_tests_properties(hdz PROPERTIES LABELS kp)
 
   # The other HDZero checks read kepyur-hd's recordings and Python reference (89 GB, not in any repository): they are
   # only there where that directory is
@@ -138,10 +145,8 @@ if(NOT ANDROID)
     target_compile_options(hdz_overload PRIVATE -O2 -Wall -Wextra)
     set(R ${CMAKE_BINARY_DIR}/hdz_replay)
     add_test(NAME hdz_unit COMMAND hdz_unit ${KEPYUR_HDZ_SPIKE}/rec/r1-g12.cs16)
-    add_test(NAME hdz_blocks_coef COMMAND ${PY} ${T}/check_blocks.py coef ${R})
-    add_test(NAME hdz_blocks_rgb COMMAND ${PY} ${T}/check_blocks.py rgb ${R})
     add_test(NAME hdz_frontend COMMAND ${PY} ${T}/check_frontend.py ${R} r1-g12 colours gratings-22 edges-05 levels-10)
-    foreach(m partial e2e chunks noise offset timeline pipe)
+    foreach(m partial lastrow chunks noise offset timeline pipe)
       add_test(NAME hdz_${m} COMMAND ${PY} ${T}/check_frontend.py --${m} ${R})
     endforeach()
     add_test(NAME hdz_stress COMMAND ${PY} ${T}/check_stress.py ${R})
@@ -149,7 +154,7 @@ if(NOT ANDROID)
     add_test(NAME hdz_datalink COMMAND ${PY} ${T}/check_datalink.py ${R})
     add_test(NAME hdz_overload COMMAND hdz_overload ${KEPYUR_HDZ_SPIKE}/out/stress/loop.cs16)
     add_test(NAME hdz_antennas COMMAND ${PY} ${T}/check_antennas.py ${R})
-    set(HDZ_TESTS hdz_unit hdz_blocks_coef hdz_blocks_rgb hdz_frontend hdz_partial hdz_e2e hdz_chunks hdz_noise hdz_offset
+    set(HDZ_TESTS hdz_unit hdz_frontend hdz_partial hdz_lastrow hdz_chunks hdz_noise hdz_offset
       hdz_timeline hdz_pipe hdz_stress hdz_weak hdz_datalink hdz_overload hdz_antennas)
   endif()
 
@@ -171,7 +176,12 @@ if(NOT ANDROID)
     # the radio end to end on recordings: HDZero's from kepyur-hd, analog's from rec/ (each part skipped where
     # its recording is not)
     add_test(NAME sim COMMAND ${PY} ${T}/check_sim.py ${CMAKE_BINARY_DIR}/kp_sim)
-    list(APPEND HDZ_TESTS sim)
+    # ... and on made-up VTXs: one that changes mode, one in a mode not decoded, a 540p60 one (kp_hdz_tests --write: no
+    # recording needed; three files of 480 MB in the build directory)
+    add_test(NAME sim_modes COMMAND ${PY} ${T}/check_sim.py ${CMAKE_BINARY_DIR}/kp_sim modes)
+    list(APPEND HDZ_TESTS sim sim_modes)
+    # (real time: beside seven other tests each has failed once in three runs, with nothing wrong when run again)
+    set_tests_properties(sim sim_modes PROPERTIES RUN_SERIAL TRUE)
   endif()
   set_tests_properties(combine radio_unit ${HDZ_TESTS} PROPERTIES LABELS kp
     ENVIRONMENT "KEPYUR_HDZ_SPIKE=${KEPYUR_HDZ_SPIKE};KEPYUR_REC=${KEPYUR_ROOT}/rec")

@@ -16,8 +16,8 @@
 //                                           --frames still writes whole pictures, each put together from its strips
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -framerate 60 -fflags nobuffer -i -
 //                                           (HDZero: 960x720 or 720x540)
-//   ... --format 720p60|nano720|540p90|540p60|auto   HDZero format (auto by default)
 // Status JSON goes to stderr once a second.
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -42,11 +42,8 @@ int main(int argc, char **argv) {
   const auto is_hdz = [](const std::string &v) { return v == "hdz" || v == "hdzero"; };
   std::string rec_prefix;
   int rate = 1;
-#if KP_HDZ
-  hdz::Format format = hdz::Format::Auto;
-#endif
   Diversity diversity = Diversity::One;
-  bool frames = false, strips = false;
+  bool frames = false, strips = false, undc = true;
   int strip_rows = 0;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
@@ -55,14 +52,6 @@ int main(int argc, char **argv) {
       const std::string v = i + 1 < argc ? argv[i + 1] : "";
       if (v == "analog" || v == "both" || is_hdz(v)) systems = v == "analog" ? kAnalog : v == "both" ? kBoth : kHdz, i++;
     }
-#if KP_HDZ
-    else if (k == "--format" && i + 1 < argc) {
-      if (!hdz::parse_format(argv[++i], format)) {
-        std::fprintf(stderr, "unknown HDZero format %s\n", argv[i]);
-        return 2;
-      }
-    }
-#endif
     else if (k == "--kind" && i + 1 < argc) kind = is_hdz(argv[++i]) ? Kind::Hdz : Kind::Analog;
     else if (k == "--gain" && i + 1 < argc) gain = std::string(argv[++i]) == "auto" ? Radio::kGainAuto : std::atof(argv[i]);
     else if (k == "--watch" && i + 1 < argc) { mode = "watch"; mhz = std::atof(argv[++i]); }
@@ -70,6 +59,7 @@ int main(int argc, char **argv) {
     else if (k == "--stop-after" && i + 1 < argc) stop_after = std::atof(argv[++i]);
     else if (k == "--retune" && i + 2 < argc) { retune_s = std::atof(argv[++i]); retune_mhz = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
+    else if (k == "--no-undc") undc = false;
     else if (k == "--strips") {
       strips = true;
       if (i + 1 < argc && std::atoi(argv[i + 1]) > 0) strip_rows = std::atoi(argv[++i]);
@@ -82,7 +72,7 @@ int main(int argc, char **argv) {
     else if (k == "-v") set_log_debug(true);
     else {
       std::fprintf(stderr, "usage: kp_live [--scan [analog|hdz|both] [--stop-after SECONDS] | --watch MHZ [--kind analog|hdz] [--retune SECONDS MHZ] | --test RATE_SEL "
-                           "SECONDS] [--format 720p60|nano720|540p90|540p60|auto] [--antennas 1|2|best] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [--strips [ROWS]] [-v]\n");
+                           "SECONDS] [--antennas 1|2|best] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [--strips [ROWS]] [-v]\n");
       return 2;
     }
   }
@@ -90,6 +80,7 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, [](int) { g_stop = true; });
   std::signal(SIGPIPE, [](int) { g_stop = true; });
   std::vector<uint8_t> pic;  // as a screen that draws only the lines a frame says are new (Frame::y0, y1)
+  std::map<std::pair<int, int>, long> written;  // --frames: the pictures written, by size (said at the end)
   Radio radio([&](const Frame &f) {
     if (!frames || g_stop) return;
     const size_t rowb = static_cast<size_t>(f.width) * 4;
@@ -98,6 +89,7 @@ int main(int argc, char **argv) {
     if (f.y1 < f.height) return;  // (a picture's last strip, or all of it)
     std::fwrite(pic.data(), 1, pic.size(), stdout);
     std::fflush(stdout);
+    written[{f.width, f.height}]++;
   });
   try {
     radio.open(-1);
@@ -105,12 +97,10 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "open failed: %s\n", e.what());
     return 1;
   }
-#if KP_HDZ
-  radio.set_hdz_format(format);
-#endif
   radio.set_diversity(diversity);
   radio.set_gain(gain);
   radio.set_strips(strips);
+  radio.set_blind_spot_repair(undc);
   if (strip_rows) radio.set_hdz_strip_rows(strip_rows);
   if (rec_secs > 0) radio.record(rec_secs, rec_prefix);
   if (mode == "scan") radio.scan(systems);
@@ -140,5 +130,6 @@ int main(int argc, char **argv) {
     if (mode == "test" && std::chrono::steady_clock::now() - t0 > std::chrono::duration<double>(secs + 30)) break;
   }
   radio.close();
+  for (const auto &[size, n] : written) std::fprintf(stderr, "pictures %dx%d %ld\n", size.first, size.second, n);
   return 0;
 }

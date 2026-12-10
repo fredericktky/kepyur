@@ -16,7 +16,7 @@ constexpr double kEdge = 16.5e6;     // usable +- span at 40 MS/s (BW40 DFIR is 
 constexpr double kCapture = 0.09;    // s of IQ per scan step (60 ms acquisition + ~300 lines)
 constexpr double kPsdSpan = 0.012;   // s of it for the spectrum
 constexpr int64_t kSnrEveryMs = 500;  // live SNR while watching (~2 % of a core at 20 MS/s)
-constexpr double kSnrSpan = 8e6;      // +- span the BW20 RX filter passes flat (-3 dB at ~9.2 MHz)
+constexpr double kSnrSpan = 8e6;      // +- span the BW20 RX filter passes flat (-0.3 dB at 9.25 MHz, -3 at 10.25)
 }  // namespace
 
 void Radio::reset_analog() {
@@ -24,16 +24,20 @@ void Radio::reset_analog() {
   _combiner.reset();
 }
 
-// Watch at 20 MS/s with the chip's AGC: the same picture as at 40 (the BW20 RX filter is +-10 MHz either way) for
-// half the samples, and a bank has 390 us to be shipped in instead of 185, which no host has missed (at 40 a phone
-// drawing by GPU was late 50 times a minute, 2026-12-03). 40 MS/s is the debug rate (set_watch_rate), with its
-// fallback to 20 (watch_fault). Both on a 40 MHz channel: at
-// 20 MHz width the OFDM CCA/AGC froze the LA in 120-sample runs (wifi-sdr RxSettings::wide).
+// Watch at 20 MS/s: half the samples of 40, and a bank has 390 us to be shipped in instead of 185, which no host
+// has missed (at 40 a phone drawing by GPU was late 50 times a minute, 2026-12-03). 40 MS/s is the debug rate
+// (set_watch_rate), with its fallback to 20 (watch_fault). Both on a 40 MHz channel: at 20 MHz width the OFDM
+// CCA/AGC froze the LA in 120-sample runs (wifi-sdr RxSettings::wide). At 20 MS/s wifi-sdr gives the stream the
+// chip's 20 MHz receive filter, but only at a fixed gain (Auto is one: rules.h AnalogGain); with the chip's own
+// gain control (set_gain < 0) it has the 40 MHz one, and what lies 10 to 20 MHz from the centre folds into the
+// stream (found by fpvDROID, 2026-12-08: 2 dB on a weak signal; wifi-sdr #39). Until 2026-12-09 every 20 MS/s
+// watch had the 40 MHz filter, whatever these comments said.
 int Radio::begin_watch_analog() {
   _snr_psd.reset();
   _snr_t_ms = 0;
   std::lock_guard<std::mutex> l(_m);
   _watch_comb = _comb;  // a decoder rebuilt later in this watch (fallback, shift) keeps it
+  _again.watch_started(_watch_hz);
   for (auto &v : _lat) v = 0;
   _snr_db = -1;
   _vstats = {}, _fps = 0;  // the last channel's lock until the new decoder's first second: not this one's
@@ -70,7 +74,7 @@ void Radio::unpack(const Bank &b, std::vector<cf> &out, std::vector<cf> *out_b) 
 }
 
 // A stream restart during a watch. At 40 MS/s, three of them within 5 s (rules.h FaultWindow) switch the watch to
-// 20 MS/s for the rest of the session (same picture: the BW20 RX filter is +-10 MHz either way); true when it
+// 20 MS/s for the rest of the session; true when it
 // did (the bank in hand is from the old stream). A link that cannot carry 40 MS/s restarts every 0.2-0.3 s
 // (Chrome's WebUSB: ~14k transfers/s against the 24.4k needed); a healthy one runs minutes without one. (Only
 // with the debug rate now: a watch is at 20 MS/s unless asked otherwise.)
@@ -88,6 +92,26 @@ bool Radio::watch_fault(double hz) {
   _gen_seen = ~0u;
   tune(hz, 2, Kind::Analog);
   return true;
+}
+
+// Auto gain (rules.h AnalogGain): the watched stream read for clipping, both antennas when both are in use (they
+// share the gain). A change goes to the receiver as the gain alone, which the stream applies while it runs.
+void Radio::watch_gain_analog() {
+  {
+    std::lock_guard<std::mutex> l(_m);
+    if (_gain_db < kGainAuto || _gain_max <= 0) return;  // by hand, the chip's own, or no gain range (the simulator)
+  }
+  const int64_t t = now_ms();
+  bool changed = _again.watch(_iq.data(), _iq.size(), t);
+  if (!changed && _combiner) changed = _again.watch(_iq_b.data(), _iq_b.size(), t);
+  if (!changed) return;
+  wsdr::RxSettings s = _rx->settings();
+  s.gain_db = _again.gain();
+  _rx->set(s);
+  KP_LOGI("radio: gain to %.0f dB: the stream %s (shape %+.3f off round, size %.0f counts)", s.gain_db,
+          s.gain_db < AnalogGain::kHigh ? "is clipped" : "has room again", _again.shape(), _again.size());
+  std::lock_guard<std::mutex> l(_m);
+  _gain_now = s.gain_db;
 }
 
 void Radio::measure_snr(const std::vector<cf> &iq, double fs) {
@@ -123,6 +147,7 @@ void Radio::watch_analog(Bank &b) {
                                      PictureOpts{.comb = _watch_comb.load(), .strips = _strips.load()});
     _fe_fs = b.fs;
     _fe_shift = b.shift_hz;
+    _repair.new_stream();
     bool two, asked, best;
     {
       std::lock_guard<std::mutex> l(_m);
@@ -131,7 +156,7 @@ void Radio::watch_analog(Bank &b) {
       best = two && _div_req == Diversity::Best;
     }
     if (asked && !two) KP_LOGW("radio: one antenna (the adapter has one path)");
-    _combiner = two ? std::make_unique<Combiner>(Combiner::skew_for(b.fs), best) : nullptr;
+    _combiner = two ? std::make_unique<Combiner>(Combiner::skew_for(b.fs), best, b.fs) : nullptr;
     _ants = two ? 2 : 1;
     _ant_active = best ? 0 : -1;
     if (two) KP_LOGI("radio: two antennas, %s", best ? "the cleaner one at a time" : "combined");
@@ -144,6 +169,7 @@ void Radio::watch_analog(Bank &b) {
   }
   _gen_seen = b.gen;
   unpack(b, _iq, _combiner ? &_iq_b : nullptr);
+  watch_gain_analog();
   // Debug recording: the watched IQ as int16 (LA value << 4, as wsdr_probe writes .cs16), whole banks, each
   // antenna as it came (B not delayed: kp_replay --b lines it up itself).
   if (const size_t ns = record_begin(b, _iq.size(), _combiner != nullptr)) {
@@ -158,6 +184,14 @@ void Radio::watch_analog(Bank &b) {
     write(_iq, _rec);
     if (_rec_b) write(_iq_b, _rec_b);
     record_wrote(ns);
+  }
+  {
+    double gain;
+    {
+      std::lock_guard<std::mutex> l(_m);
+      gain = _gain_now;
+    }
+    _repair.bank({b.fs, b.shift_hz, gain}, now_ms(), _iq, _combiner ? &_iq_b : nullptr);
   }
   if (_combiner) {
     _combiner->process(_iq.data(), _iq_b.data(), _iq.size());
@@ -327,15 +361,14 @@ void Radio::tick_analog() {
 
 void Radio::log_status_analog() {
   KP_LOGI("status: watch %.1f MHz, antennas %d (a %.0f b %.0f dB), cpu demod %.0f%% decode %.0f%%, dropped usb "
-          "%llu decode %llu, restarts %llu, late banks %llu, missing packets %llu, "
+          "%llu decode %llu, restarts %llu, dropped banks %llu, "
           "reopens %llu, gain retries %u, %s %s%s lock %.2f fps %.0f, acq %llu lost %llu rephase %llu, holds %llu, fields "
           "coasted %llu, sync snr %.0f, filter %.0f MHz (%llu changes), cpu time: demod %.0f%% "
           "decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu, latency usb queue %.1f demod %.1f decode queue %.1f "
           "decode %.1f field %.1f display %.1f screen %.1f = %.1f ms", _watch_hz / 1e6, _ants.load(), _ant_snr[0],
           _ant_snr[1], _load * 100, _dload * 100,
           (unsigned long long)_dropped.load(), (unsigned long long)_ddropped.load(),
-          (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)(_rx ? _rx->status().late_banks : 0),
-          (unsigned long long)(_rx ? _rx->status().missing_packets : 0),
+          (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)(_rx ? _rx->status().drops : 0),
           (unsigned long long)_reopens.load(), _rx ? _rx->status().gain_retries : 0u, _vstats.std_name, _vstats.colour ? "colour" : "grey", _vstats.holding ? " held" : "", _vstats.lock_recent, _fps,
           (unsigned long long)_vstats.acquisitions, (unsigned long long)_vstats.losses,
           (unsigned long long)_vstats.rephases, (unsigned long long)_vstats.holds,

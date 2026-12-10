@@ -57,7 +57,7 @@ std::string jstr(const std::string &s) {
 
 Radio::Radio(FrameSink frames) : _frames(std::move(frames)) {
 #if KP_HDZ
-  _on_cells = [this](const uint8_t *c, size_t n, int row0, int row1) { on_cells(c, n, row0, row1); };
+  _on_cells = [this](const uint8_t *c, size_t n, const hdz::Mode &m, int row0, int row1) { on_cells(c, n, m, row0, row1); };
 #endif
 }
 
@@ -131,6 +131,15 @@ void Radio::open(int fd) {
 
 void Radio::start_stream() {
   _rx->start([this](const uint8_t *b, size_t n, const wsdr::BankMeta &m) {
+    // Banks wifi-sdr dropped just before this one (the host collected them too late: BankMeta::gap) go on as zeros,
+    // so the decoders stay in step with the signal. More than kGapFill in a row (51 ms at 40 MS/s) are left out, as
+    // banks the queue drops are: the decoders find the signal again.
+    constexpr uint32_t kGapFill = 250;
+    if (m.gap && m.gap <= kGapFill) {
+      static const std::vector<uint8_t> zeros(wsdr::Stream8822b::kBankSamples * 8);
+      for (uint32_t g = m.gap; g && n <= zeros.size(); g--)
+        on_bank(zeros.data(), n, m.seq - g, m.gen, m.fs, m.centre_hz, m.shift_hz);
+    }
     on_bank(b, n, m.seq, m.gen, m.fs, m.centre_hz, m.shift_hz);
   });
 }
@@ -235,8 +244,12 @@ void Radio::tune(double hz, int rate_sel, Kind kind) {
   s.wide = true;
   {
     std::lock_guard<std::mutex> l(_m);
-    s.agc = _gain_db < 0 || (_gain_db >= kGainAuto && kind == Kind::Analog);
-    if (!s.agc) s.gain_db = _gain_db >= kGainAuto ? _agc.gain() : _gain_db;
+    // Auto: HDZero's follower; an analog watch's pick; a scan, a sweep and the stream test at what the chip idles at
+    s.agc = _gain_db < 0;
+    if (!s.agc)
+      s.gain_db = _gain_db < kGainAuto ? _gain_db
+                  : kind == Kind::Hdz ? _agc.gain()
+                  : _mode == Mode::Watch ? _again.gain() : AnalogGain::kHigh;
     _gain_now = s.agc ? -1 : s.gain_db;
   }
   _rx->set(s);
@@ -438,9 +451,9 @@ void Radio::dsp_loop() {
           systems = _scan_systems;
         }
         _plan.clear();
-        // HDZero's channels first: its eight steps are done in a third of a second
+        // HDZero's channels first: a step of it is 40 ms or so
         if (KP_HDZ && (systems & kHdz))
-          for (const auto &ch : kRaceband) _plan.push_back({Kind::Hdz, ch.second, ch.first});
+          for (const auto &ch : kHdzChannels) _plan.push_back({Kind::Hdz, ch.second, ch.first});
         if (systems & kAnalog) {
           // the common analog bands first (A, B, E, F, R: 5645..5945), then the low band (L: 5362..5621)
           for (double c = 5652e6; c <= 5940e6; c += kStep) _plan.push_back({Kind::Analog, c, ""});

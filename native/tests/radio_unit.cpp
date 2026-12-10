@@ -2,7 +2,9 @@
 // exit code.
 #undef NDEBUG
 #include <cassert>
+#include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 
 #include "cores.h"
@@ -61,6 +63,26 @@ static void test_scan_merge_rule() {
   assert(an.size() == 1 && an[0].snr_db == 28 && an[0].hz == 5801e6);
   merge_pilots(an, {A(5820e6, 28, 3000)});  // another pilot
   assert(an.size() == 2);
+}
+
+// One HDZero carrier is one pilot: the front end also locks, badly, 20 MHz beside a VTX (its signal is 27 MHz wide, so
+// its edge is in the neighbour's passband: F1 and F2), and the scan visits both.
+static void test_scan_hdz_edge_is_not_a_pilot() {
+  std::vector<Pilot> list;
+  merge_pilots(list, {H("F1", 5740e6, -21, kNow)});
+  merge_pilots(list, {H("F2", 5760e6, -7, kNow + 40)});  // the next step of the same scan
+  assert(list.size() == 1 && list[0].name == "F1" && list[0].evm_db == -21);
+  list.clear();
+  merge_pilots(list, {H("F1", 5740e6, -7, kNow)});       // the VTX on F2: the edge is seen first
+  merge_pilots(list, {H("F2", 5760e6, -21, kNow + 40)});
+  assert(list.size() == 1 && list[0].name == "F2");
+  list.clear();
+  merge_pilots(list, {H("R1", 5658e6, -20, kNow), H("R2", 5695e6, -8, kNow)});  // 37 MHz apart: two pilots
+  assert(list.size() == 2);
+  list.clear();
+  merge_pilots(list, {H("F2", 5760e6, -8, kNow)});       // a pilot who was on F2 ten minutes ago stays listed (as old)
+  merge_pilots(list, {H("F1", 5740e6, -21, kNow + 600000)});
+  assert(list.size() == 2);
 }
 
 static void test_scan_prefers_watched_over_best() {
@@ -160,10 +182,17 @@ static void test_evm_bars() {
   assert(evm_bars(-5) == 1);
 }
 
-static void test_raceband() {
-  assert(kRaceband.size() == 8);
-  assert(std::string(kRaceband[0].first) == "R1" && kRaceband[0].second == 5658e6);
-  assert(std::string(kRaceband[7].first) == "R8" && kRaceband[7].second == 5917e6);
+static void test_hdz_channels() {  // what an HDZero scan visits: Raceband, the Lowband, E1, F1, F2, F4, by frequency
+  assert(kHdzChannels.size() == 20);
+  assert(std::string(kHdzChannels[0].first) == "L1" && kHdzChannels[0].second == 5362e6);
+  assert(std::string(kHdzChannels[19].first) == "R8" && kHdzChannels[19].second == 5917e6);
+  for (size_t i = 1; i < kHdzChannels.size(); i++) assert(kHdzChannels[i - 1].second < kHdzChannels[i].second);
+  const auto has = [](const char *name, double hz) {
+    for (const auto &c : kHdzChannels)
+      if (std::string(c.first) == name) return c.second == hz;
+    return false;
+  };
+  assert(has("R1", 5658e6) && has("L8", 5621e6) && has("E1", 5705e6) && has("F1", 5740e6) && has("F2", 5760e6) && has("F4", 5800e6));
 }
 
 // Android resets a thread's affinity when it moves the app between cpusets: keep_on_core puts it back.
@@ -206,12 +235,50 @@ static void test_gain_control() {
   assert(none.update(1e4) == 0);
 }
 
+// A carrier of `size` counts turning through every phase, cut off at +-limit as the chip's converter does.
+static std::vector<std::complex<float>> carrier(float size, float limit) {
+  std::vector<std::complex<float>> v(8192);
+  for (size_t i = 0; i < v.size(); i++) {
+    const float p = 0.37f * static_cast<float>(i);
+    v[i] = {std::clamp(size * std::cos(p), -limit, limit), std::clamp(size * std::sin(p), -limit, limit)};
+  }
+  return v;
+}
+
+static void test_analog_gain() {
+  AnalogGain g;
+  g.watch_started(5769e6);
+  int64_t t = 0;
+  // fed in banks 5 ms apart until the gain changes or `ms` have gone by
+  const auto feed = [&](const std::vector<std::complex<float>> &v, int64_t ms) {
+    for (const int64_t end = t + ms; t < end; t += 5)
+      if (g.watch(v.data(), v.size(), t)) return true;
+    return false;
+  };
+  const auto round = carrier(600, 1e9f), cut = carrier(900, 500), small = carrier(20, 1e9f);
+  assert(g.gain() == AnalogGain::kHigh);
+  assert(!feed(round, 1000) && g.gain() == AnalogGain::kHigh);  // a strong round carrier is not a clipped one
+  const int64_t t0 = t;
+  assert(feed(cut, 1000) && g.gain() == AnalogGain::kLow);       // clipped: down ...
+  assert(t - t0 <= 2 * AnalogGain::kWindowMs + 10);              // ... within two readings
+  assert(!feed(round, 1000));  // at the low gain the stream is still large: 5.6 times larger again at kHigh
+  const int64_t t1 = t;
+  assert(feed(small, 2000) && g.gain() == AnalogGain::kHigh);    // the transmitter moved away: back up ...
+  assert(t - t1 <= AnalogGain::kSettleMs + AnalogGain::kUpMs + 2 * AnalogGain::kWindowMs);  // ... in half a second
+  g.watch_started(5769.5e6);  // the same carrier keeps what is known
+  assert(feed(cut, 1000) && g.gain() == AnalogGain::kLow);
+  g.watch_started(5800e6);    // another starts high
+  assert(g.gain() == AnalogGain::kHigh);
+}
+
 int main() {
   test_gain_control();
+  test_analog_gain();
   test_scan_nothing_ever();
   test_scan_nothing_keeps_watched_channel();
   test_scan_best_first();
   test_scan_merge_rule();
+  test_scan_hdz_edge_is_not_a_pilot();
   test_scan_prefers_watched_over_best();
   test_scan_old_pilots_not_auto_watched();
   test_scan_back_to_blind_watch();
@@ -221,7 +288,7 @@ int main() {
   test_snr_bars();
   test_fault_window();
   test_evm_bars();
-  test_raceband();
+  test_hdz_channels();
   test_keep_on_core();
   std::puts("radio_unit: ok");
   return 0;
