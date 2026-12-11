@@ -94,7 +94,7 @@ bool Radio::superspeed() const {
   return _superspeed;
 }
 
-void Radio::open(int fd) {
+void Radio::open(int fd, int bus, std::string port) {
   close();
   auto log = std::make_shared<Logger>();
   auto rx = std::make_unique<wsdr::Receiver>(log);
@@ -108,10 +108,14 @@ void Radio::open(int fd) {
   // minute and the default 256 (10 ms) then missed the chip's deadline (2026-11-24)
   s.depth = 768;
 #endif
-  KP_LOGI("radio: opening adapter (%s)", fd >= 0 ? "Android fd" : "bus scan");
-  rx->open(wsdr::kPid8812bu, s, -1, {}, fd);
+  if (fd >= 0) KP_LOGI("radio: opening adapter (Android fd)");
+  else if (bus >= 0 || !port.empty())
+    KP_LOGI("radio: opening adapter (bus %d port %s)", bus, port.empty() ? "any" : port.c_str());
+  else KP_LOGI("radio: opening adapter (bus scan)");
+  rx->open(wsdr::kPid8812bu, s, bus, port, fd);
   const auto caps = rx->caps();
-  KP_LOGI("radio: %s, USB %s, fastest continuous rate %.1f MS/s", caps.chip.c_str(), caps.superspeed ? "3" : "2",
+  KP_LOGI("radio: %s%s, USB %s, fastest continuous rate %.1f MS/s", caps.chip.c_str(),
+          caps.mac.empty() ? "" : (" (" + caps.mac + ")").c_str(), caps.superspeed ? "3" : "2",
           wsdr::Receiver::rate_of(caps.min_rate_sel) / 1e6);
   if (!caps.superspeed) {
     // 40 MS/s does not stream on USB 2; open at a rate it can, so the stream still comes up for diagnostics
@@ -125,6 +129,9 @@ void Radio::open(int fd) {
     _gain_now = -1;
     _paths = caps.paths;
     _chip = caps.chip;
+    _mac = caps.mac;
+    _bus = bus;
+    _port = std::move(port);
     _open = true;
     _mode = Mode::Idle;
     _mode_epoch++;
@@ -173,7 +180,7 @@ bool Radio::reopen() {
   if (_stop) return false;
   const auto t0 = now_ms();
   try {
-    _rx->open(wsdr::kPid8812bu, _rx->settings(), -1, {}, _fd);
+    _rx->open(wsdr::kPid8812bu, _rx->settings(), _bus, _port, _fd);
     start_stream();
   } catch (const std::exception &e) {
     KP_LOGE("radio: reopen failed: %s", e.what());
@@ -685,7 +692,11 @@ std::string Radio::status_json() {
   // the fallback is analog's alone
   const char *usb = _fallback && _watch_kind == Kind::Analog ? "fallback" : _faults.unstable(t) ? "unstable" : "ok";
   o << "{\"open\":" << (_open ? "true" : "false") << ",\"usb3\":" << (_superspeed ? "true" : "false")
-    << ",\"chip\":" << jstr(_chip) << ",\"rx_state\":" << jstr(wsdr::rx_state_name(rs.state))
+    << ",\"chip\":" << jstr(_chip);
+  if (_bus >= 0) o << ",\"bus\":" << _bus;
+  if (!_port.empty()) o << ",\"port\":" << jstr(_port);
+  if (!_mac.empty()) o << ",\"mac\":" << jstr(_mac);
+  o << ",\"rx_state\":" << jstr(wsdr::rx_state_name(rs.state))
     << ",\"rx_error\":" << jstr(rs.error) << ",\"last_fault\":" << jstr(rs.last_fault)
     << ",\"mode\":\"" << modes[static_cast<int>(_mode)] << "\",\"freq_hz\":" << _req_hz
     << ",\"watch_hz\":" << _watch_hz << ",\"watch_kind\":\"" << kind_name(_watch_kind) << "\",\"fs\":" << rs.fs

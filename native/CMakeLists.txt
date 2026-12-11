@@ -29,7 +29,7 @@ target_compile_options(hdz_dsp PRIVATE -Wall -Wextra)
 
 # ---- radio ----
 set(KEPYUR_RADIO_SOURCES radio/radio.cpp radio/watch_analog.cpp radio/watch_hdz.cpp radio/rules.cpp radio/cores.cpp
-    radio/blind_spot_repair.cpp)
+    radio/blind_spot_repair.cpp radio/adapters.cpp radio/adapters_usb.cpp)
 if(KEPYUR_RADIO)
   if(ANDROID)
     include(cmake/libusb_android.cmake)  # libusb from source + a pkg-config file devourer can find
@@ -102,6 +102,12 @@ if(NOT ANDROID)
   target_include_directories(kp_radio_unit PRIVATE radio)
   target_compile_options(kp_radio_unit PRIVATE -O1 -g -Wall -Wextra)
   add_test(NAME radio_unit COMMAND kp_radio_unit)
+  # multi-adapter filtering, sorting, and USB 3 re-enumeration port matching (no hardware, builds on Windows too)
+  add_executable(kp_adapters_test tests/adapters_test.cpp radio/adapters.cpp)
+  target_include_directories(kp_adapters_test PRIVATE radio)
+  target_compile_options(kp_adapters_test PRIVATE -O1 -g -Wall -Wextra -UNDEBUG)
+  add_test(NAME adapters COMMAND kp_adapters_test)
+  set_tests_properties(adapters PROPERTIES LABELS kp)
   # the Quest's pure parts (no OpenXR): the open gesture, the refresh, the layers' sizes
   add_executable(quest_gesture_test tests/quest_gesture_test.cpp quest/menu_gesture.cpp)
   add_executable(quest_refresh_test tests/quest_refresh_test.cpp)
@@ -171,6 +177,13 @@ if(NOT ANDROID)
     add_executable(kp_live tools/kp_live.cpp)
     target_link_libraries(kp_live PRIVATE kepyur_radio Threads::Threads)
     target_compile_options(kp_live PRIVATE -O2 -Wall)
+    # Local HTTP + WebSocket multi-adapter host for the web UI (1-4 feeds in one browser window)
+    add_executable(kepyur-host tools/kepyur_host.cpp)
+    target_link_libraries(kepyur-host PRIVATE kepyur_radio Threads::Threads)
+    if(WIN32)
+      target_link_libraries(kepyur-host PRIVATE ws2_32 shell32)
+    endif()
+    target_compile_options(kepyur-host PRIVATE -O2 -Wall -Wextra)
     # kp_live with a simulated receiver that plays a recording back as a tunable adapter (KP_SIM_FILE):
     # the scan -> pick -> watch flow end to end without hardware. sim_receiver.o supplies every
     # wsdr::Receiver symbol, so the archive's receiver.o is never pulled in.

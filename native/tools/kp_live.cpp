@@ -1,11 +1,15 @@
 // kp_live: kepyur's radio (scan / watch / stream test) on the desktop with the adapter plugged in; kp_sim is the
 // same program against a recording played back as a tunable adapter (tools/sim_receiver.cpp).
+//   kp_live --list [--json]                 list connected supported adapters (bus, port path, USB speed, USB ID)
 //   kp_live --scan [analog|hdz|both]        scan for those systems (default both), then watch the best pilot
 //   kp_live --watch 5769 [--kind analog|hdz]  watch one frequency (MHz) as that system (default analog), whether
 //                                           or not anything is there
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
-//   kp_live --usb3                          switch an 8812BU that came up at USB 2 to USB 3 and exit (it
-//                                           re-enumerates: wait a few seconds before opening it)
+//   kp_live --usb3 [--bus N] [--port P] [--wait [S]] [--force] [--json]
+//                                           switch the selected 8812BU (or first found) from USB 2 to USB 3 and exit;
+//                                           with --wait, waits for re-enumeration and prints the new bus/port
+//   ... --bus N --port P                    pick one adapter by USB bus number and/or port path (e.g. --port 1.4)
+//   ... --auto-usb3                         switch the selected adapter to USB 3 before opening (tracks port change)
 //   ... --antennas 2|best                   both of the adapter's antennas: combined, or the better one at a
 //                                           time (default 1: antenna A)
 //   ... --stop-after S                      end the scan after S seconds (watch what it found, else idle)
@@ -35,8 +39,7 @@
 #include <io.h>
 #endif
 
-#include <libusb.h>
-
+#include "adapters_usb.h"
 #include "log.h"
 #include "radio.h"
 #include "session.h"
@@ -45,35 +48,67 @@
 using namespace kp;
 static std::atomic<bool> g_stop{false};
 
-// --usb3: the first 8812BU found, switched to USB 3 if it is at USB 2 (as the web version's usb3 command).
-// Prints wifi-sdr's result name: Requested (it re-enumerates now), NotNeeded, NotFound, or a failure.
-static int usb3_switch() {
-  libusb_context *ctx = nullptr;
-  if (libusb_init(&ctx) != 0) return std::printf("Failed: libusb_init\n"), 1;
-  libusb_device **list = nullptr;
-  const ssize_t n = libusb_get_device_list(ctx, &list);
-  int bus = -1, speed = 0;
-  std::string port;
-  for (ssize_t i = 0; i < n; i++) {
-    libusb_device_descriptor dd{};
-    if (libusb_get_device_descriptor(list[i], &dd) == 0 &&
-        wsdr::realtek_pid(dd.idVendor, dd.idProduct) == wsdr::kPid8812bu) {
-      bus = libusb_get_bus_number(list[i]);
-      uint8_t ports[8];
-      const int np = libusb_get_port_numbers(list[i], ports, 8);
-      for (int k = 0; k < np; k++) port += (k ? "." : "") + std::to_string(ports[k]);
-      speed = libusb_get_device_speed(list[i]);
-      break;
-    }
+static bool parse_nonneg_int(const char *s, int &out) {
+  if (!s || !*s) return false;
+  char *end = nullptr;
+  const long v = std::strtol(s, &end, 10);
+  if (end == s || *end != '\0' || v < 0 || v > 65535) return false;
+  out = static_cast<int>(v);
+  return true;
+}
+
+static int run_list(bool json) {
+  std::string err;
+  const auto adapters = list_adapters(&err);
+  if (!err.empty()) {
+    std::fprintf(stderr, "list failed: %s\n", err.c_str());
+    return 1;
   }
-  if (list) libusb_free_device_list(list, 1);
-  libusb_exit(ctx);
-  if (bus < 0) return std::printf("NotFound\n"), 2;
-  if (speed >= LIBUSB_SPEED_SUPER) return std::printf("NotNeeded\n"), 0;
-  std::string detail;
-  const auto r = wsdr::request_usb3(wsdr::kPid8812bu, bus, port, &detail);
-  std::printf("%s%s\n", wsdr::usb3_switch_name(r), detail.empty() ? "" : (": " + detail).c_str());
-  return r == wsdr::Usb3Switch::Requested ? 0 : 1;
+  if (json) {
+    std::printf("%s\n", adapters_to_json(adapters).c_str());
+    return 0;
+  }
+  if (adapters.empty()) {
+    std::fprintf(stderr, "No supported adapters found.\n");
+    return 0;
+  }
+  for (const auto &a : adapters) {
+    std::printf("bus %-2d  port %-8s  %-7s  %s  %s\n", a.bus, a.port.empty() ? "-" : a.port.c_str(),
+                a.speed_name.c_str(), usb_id_string(a.vid, a.pid).c_str(), a.model.c_str());
+  }
+  return 0;
+}
+
+// --usb3: switch the selected 8812BU (or first found) from USB 2 to USB 3.
+// With wait=true, waits for re-enumeration and follows any bus/port change on the USB 3 side of the hub.
+static int run_usb3(int bus, const std::string &port, bool wait, int wait_ms, bool force, bool json) {
+  const auto r = switch_adapter_usb3(bus, port, wait, wait_ms, force);
+  if (json) {
+    std::printf("%s\n", switch_result_to_json(r).c_str());
+    if (!r.found) return 2;
+    if (r.timed_out) return 1;
+    return (r.status == wsdr::Usb3Switch::Requested || r.status == wsdr::Usb3Switch::NotNeeded) ? 0 : 1;
+  }
+  if (!r.found) {
+    if (!r.detail.empty() && r.detail != "no supported adapter found")
+      std::fprintf(stderr, "%s\n", r.detail.c_str());
+    std::printf("NotFound\n");
+    return 2;
+  }
+  if (r.status == wsdr::Usb3Switch::NotNeeded) {
+    std::printf("NotNeeded bus=%d port=%s\n", r.after.bus, r.after.port.c_str());
+    return 0;
+  }
+  if (r.status == wsdr::Usb3Switch::Requested) {
+    if (wait && !r.timed_out) {
+      std::printf("requested bus=%d port=%s usb=%d\n", r.after.bus, r.after.port.c_str(), r.after.superspeed ? 3 : 2);
+      return 0;
+    }
+    std::printf("%s%s\n", wsdr::usb3_switch_name(r.status), r.detail.empty() ? "" : (": " + r.detail).c_str());
+    return r.timed_out ? 1 : 0;
+  }
+  std::printf("%s%s\n", wsdr::usb3_switch_name(r.status), r.detail.empty() ? "" : (": " + r.detail).c_str());
+  return 1;
 }
 
 int main(int argc, char **argv) {
@@ -87,9 +122,32 @@ int main(int argc, char **argv) {
   Diversity diversity = Diversity::One;
   bool frames = false, strips = false, undc = true;
   int strip_rows = 0;
+  int bus = -1;
+  std::string port;
+  bool do_list = false, do_usb3 = false, auto_usb3 = false, wait_usb3 = false, force_usb3 = false, json_out = false;
+  int wait_ms = 6000;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
-    if (k == "--scan") {
+    if (k == "--list") do_list = true;
+    else if (k == "--json") json_out = true;
+    else if (k == "--bus" && i + 1 < argc) {
+      if (!parse_nonneg_int(argv[++i], bus)) {
+        std::fprintf(stderr, "invalid --bus value: %s\n", argv[i]);
+        return 2;
+      }
+    }
+    else if (k == "--port" && i + 1 < argc) port = argv[++i];
+    else if (k == "--usb3") do_usb3 = true;
+    else if (k == "--auto-usb3") auto_usb3 = true;
+    else if (k == "--force") force_usb3 = true;
+    else if (k == "--wait") {
+      wait_usb3 = true;
+      if (i + 1 < argc && argv[i + 1][0] != '-') {
+        const double s = std::atof(argv[i + 1]);
+        if (s > 0) { wait_ms = static_cast<int>(s * 1000); i++; }
+      }
+    }
+    else if (k == "--scan") {
       mode = "scan";
       const std::string v = i + 1 < argc ? argv[i + 1] : "";
       if (v == "analog" || v == "both" || is_hdz(v)) systems = v == "analog" ? kAnalog : v == "both" ? kBoth : kHdz, i++;
@@ -112,12 +170,36 @@ int main(int argc, char **argv) {
     }
     else if (k == "--record" && i + 2 < argc) { rec_secs = std::atof(argv[++i]); rec_prefix = argv[++i]; }
     else if (k == "-v") set_log_debug(true);
-    else if (k == "--usb3") return usb3_switch();
     else {
-      std::fprintf(stderr, "usage: kp_live [--scan [analog|hdz|both] [--stop-after SECONDS] | --watch MHZ [--kind analog|hdz] [--retune SECONDS MHZ] | --test RATE_SEL "
-                           "SECONDS] [--antennas 1|2|best] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [--strips [ROWS]] [-v]\n");
+      std::fprintf(stderr,
+                   "usage: kp_live [--list [--json] | --usb3 [--bus N] [--port P] [--wait [SECONDS]] [--force] [--json]\n"
+                   "               | --scan [analog|hdz|both] [--stop-after SECONDS]\n"
+                   "               | --watch MHZ [--kind analog|hdz] [--retune SECONDS MHZ]\n"
+                   "               | --test RATE_SEL SECONDS]\n"
+                   "               [--bus N] [--port P] [--auto-usb3] [--antennas 1|2|best] [--gain DB|auto]\n"
+                   "               [--record SECONDS PREFIX] [--frames] [--strips [ROWS]] [-v]\n");
       return 2;
     }
+  }
+  if (do_list) return run_list(json_out);
+  if (do_usb3) return run_usb3(bus, port, wait_usb3, wait_ms, force_usb3, json_out);
+  if (auto_usb3) {
+    const auto r = switch_adapter_usb3(bus, port, /*wait=*/true, wait_ms, force_usb3);
+    if (!r.found) {
+      std::fprintf(stderr, "open failed: %s\n", r.detail.empty() ? "no supported adapter found" : r.detail.c_str());
+      return 1;
+    }
+    if (r.timed_out) {
+      std::fprintf(stderr, "usb3 switch failed: %s\n", r.detail.c_str());
+      return 1;
+    }
+    if (r.status == wsdr::Usb3Switch::Failed) {
+      std::fprintf(stderr, "usb3 switch failed: %s\n", r.detail.c_str());
+      return 1;
+    }
+    // Pin Radio::open (and any future Radio::reopen) to the concrete post-switch bus/port.
+    bus = r.after.bus;
+    port = r.after.port;
   }
 #ifdef _WIN32
   _setmode(_fileno(stdout), _O_BINARY);  // --frames: raw pictures, never text-mode newlines
@@ -140,7 +222,7 @@ int main(int argc, char **argv) {
     written[{f.width, f.height}]++;
   });
   try {
-    radio.open(-1);
+    radio.open(-1, bus, port);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "open failed: %s\n", e.what());
     return 1;

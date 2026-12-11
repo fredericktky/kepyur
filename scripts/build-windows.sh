@@ -14,5 +14,5 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$SRC:/src" -w /src "$IMAGE" bash -c '
   set -e
   cmake -S native -B build/windows -G Ninja -DCMAKE_TOOLCHAIN_FILE=/src/scripts/windows/mingw.cmake \
     -DKEPYUR_RADIO=ON -DMIPS_AS=$(command -v mipsel-linux-gnu-as) >/dev/null
-  ninja -C build/windows kp_live wsdr_usbmode'
-ls -l "$ROOT/build/windows/kp_live.exe" "$ROOT/build/windows/wsdr_usbmode.exe"
+  ninja -C build/windows kp_live wsdr_usbmode kepyur-host'
+ls -l "$ROOT/build/windows/kp_live.exe" "$ROOT/build/windows/wsdr_usbmode.exe" "$ROOT/build/windows/kepyur-host.exe"

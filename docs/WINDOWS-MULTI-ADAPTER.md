@@ -3,7 +3,10 @@
 Goal: plug two or more Wi-Fi adapters into one Windows laptop and watch a different pilot from each, every
 picture on its own monitor (or its own window), analog and HDZero.
 
-Status (2026-12-11): one adapter works natively on Windows; multi-adapter not started.
+Status (2026-12-11): Step 1 (`kp_live`, `Radio`, `watch.cmd`, `Kepyur.bat`) and Step 2 (`kepyur-host.exe` +
+1–4 feed Svelte Web UI in one browser window) are implemented and verified live with two T4U v3 adapters
+simultaneously on separate USB buses (`bus 1 port 5.4` at 99.1 % and `bus 2 port 6` at 99.2 %, 0 restarts at
+40 MS/s).
 
 - Driver: the T4U v3 has one device entry on WinUSB (`USB\VID_2357&PID_0115\123456`); the switch to USB 3 keeps it
   (the entry is keyed by serial number), so Zadig is needed once only.
@@ -18,24 +21,35 @@ Status (2026-12-11): one adapter works natively on Windows; multi-adapter not st
   the host collects a fraction of a millisecond late (Windows scheduling).
 - The adapter disconnected and reconnected every 10–20 s, even unused: Windows' USB 3 link power management and
   USB selective suspend. Both off in the power plan fixes it: [WINDOWS-USB-POWER.md](WINDOWS-USB-POWER.md).
-- Scan (both systems) and watch run end to end. Picture not yet seen: no transmitter was on during the test.
-  To watch: `scripts\windows\watch.cmd 5769` (analog) or `scripts\windows\watch.cmd 5732 hdz`.
+- Multi-adapter (Step 1): `kp_live --list [--json]` lists connected adapters; `--bus N --port P` selects one
+  through `Radio::open(fd, bus, port)` and keeps it on `Radio::reopen()`; `--usb3 --bus N --port P --wait` and
+  `--auto-usb3` switch only the targeted adapter and track its new USB 3 port path (tested live on T4U v3:
+  `bus 2 port 2` at USB 2 -> `bus 2 port 6` at USB 3, then straight into a 40 MS/s stream). `Kepyur.bat` lists
+  connected adapters, can launch one `ffplay` window per adapter (optionally scanning once first), and can run
+  parallel stream tests across all adapters.
+- Dual-adapter test (2026-12-11): two TP-Link T4U v3 adapters streaming 40 MS/s simultaneously:
+  `bus 1 port 5.4` (tracked from `1.4` at USB 2) 99.1 % of banks (0 gaps, 0 restarts) and
+  `bus 2 port 6` 99.2 % (0 gaps, 0 restarts). Both also opened simultaneously inside
+  `kepyur-host.exe` over two WebSockets (one analog, one HDZero).
+- Web UI (Step 2): double-click `Kepyur-Web.bat` (or pick `W` in `Kepyur.bat`) to launch `kepyur-host.exe` on
+  `http://127.0.0.1:8080/` with 1–4 live feeds in one browser window (Auto / 1 / 2 / 4 grid, double-click or
+  `1`–`4` to solo a feed, `Scan once` + assign pilots to feeds, per-feed Tune modal, HDZero OSD, `S` stats,
+  `F` fullscreen).
 
 ## Why not WebUSB
 
 - **Throughput.** Every WebUSB transfer goes through JavaScript and the browser. On Windows it carries about
-  half of 40 MS/s (the local note in `native/radio/radio.cpp`), so HDZero (40 MS/s) is out, and several
-  adapters in one browser share that same limit.
+  half of 40 MS/s, so HDZero (40 MS/s) is out, and several adapters in one browser share that same limit.
 - **The USB 3 switch.** The 8812BU comes up at USB 2 and `usb3` (`web/kepyur_web.cpp`) switches it to USB 3.
   It re-enumerates, and Windows may treat the USB 3 device as a new one and bind the stock Realtek driver to it
   again, so the browser can no longer open it. Likely cause of "it doesn't work on Windows": unconfirmed.
 - **One adapter by design.** The page connects by itself only when exactly one adapter is paired
   (`web/app/src/App.svelte`), and `usb3()` switches the first matching device it finds.
 
-What already helps: wifi-sdr can open a given adapter by USB bus and port
-(`third_party/wifi-sdr/src/session.cpp`, `Receiver::open(pid, settings, bus, port, fd)`). Kepyur passes
-"any" today (`rx->open(wsdr::kPid8812bu, s, -1, {}, fd)` in `native/radio/radio.cpp`). Native libusb on
-WinUSB has no browser in the way, so 40 MS/s and HDZero are realistic.
+What already helps: wifi-sdr opens a given adapter by USB bus and port
+(`third_party/wifi-sdr/src/session.cpp`, `Receiver::open(pid, settings, bus, port, fd)`), and `Radio::open` now
+forwards `bus` and `port` and keeps them across `Radio::reopen()`. Native libusb on WinUSB has no browser in the
+way, so 40 MS/s and HDZero are realistic.
 
 ## Step 0: drivers (setup, no code)
 
@@ -51,21 +65,24 @@ switch.
 
 Small change, no new UI. Each adapter gets its own `kp_live` process and its own `ffplay` window.
 
-1. **Build on Windows.** `scripts/build-desktop.sh` assumes Linux and nix-shell. Add a Windows path:
-   MSYS2 UCRT64 (gcc, cmake, ninja, `mingw-w64-ucrt-x86_64-libusb`) or MSVC + vcpkg `libusb`. Fix whatever
-   POSIX-only bits turn up (signals, thread pinning in `native/radio/cores.cpp`).
-2. **List adapters.** `kp_live --list`: each supported adapter's bus, port path, speed (USB 2/3) and USB ID.
-3. **Pick one.** `--bus N` and `--port 1.4` on `kp_live`, through a new `Radio::open(int fd, int bus,
+1. **Build on Windows.** *(Done)* `scripts/build-windows.sh` cross-builds `build/windows/kp_live.exe` and
+   `wsdr_usbmode.exe` in Docker (MinGW-w64 + mipsel binutils + in-tree WinUSB libusb with `RAW_IO`).
+2. **List adapters.** *(Done)* `kp_live --list [--json]` prints each supported adapter's bus, port path, speed
+   (USB 2/3), USB ID, and model.
+3. **Pick one.** *(Done)* `--bus N` and `--port 1.4` on `kp_live`, through `Radio::open(int fd, int bus,
    std::string port)` to `rx->open(wsdr::kPid8812bu, s, bus, port, fd)`. `Radio::reopen()` keeps the same
-   bus/port.
-4. **Switch the right one.** The USB 3 switch (`wsdr::request_usb3`) is given that adapter's bus/port, not
-   the first match. After the switch the port path can change (USB 3 side of the hub): find it again by USB
-   ID on the same physical port, and log both.
-5. **Measure.** `kp_live --test 1 60 --port X` on each adapter alone, then all at once. Note drops and CPU.
-6. **Watch.** One command per adapter:
+   bus/port, and `status_json()` reports `bus`, `port`, and efuse `mac`.
+4. **Switch the right one.** *(Done)* `kp_live --usb3 --bus N --port P [--wait]` and `--auto-usb3` switch only
+   the targeted adapter (`native/radio/adapters_usb.cpp`). After the switch, snapshot-diffing against the
+   pre-switch adapter list finds the newly enumerated SuperSpeed adapter by USB ID even when its bus/port path
+   moves to the USB 3 side of the hub (verified live: `bus 2 port 2` -> `bus 2 port 6`), and logs both.
+5. **Measure.** `kp_live --test 1 60 --bus N --port P --auto-usb3` (or menu option `6` in `Kepyur.bat` to test
+   one or all adapters at once). Needs a live run with 2+ physical adapters connected.
+6. **Watch.** One command per adapter (or menu option `5` in `Kepyur.bat`, which switches each adapter to USB 3,
+   optionally scans once on adapter 1, and spawns one window per adapter):
 
-   ```powershell
-   kp_live --watch 5769 --kind hdz --port 1.4 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
+   ```cmd
+   scripts\windows\watch.cmd 5732 hdz 960x720 --bus 2 --port 6
    ```
 
    Drag each `ffplay` window to its monitor and press `F` for full screen.
@@ -93,6 +110,8 @@ Keep the Svelte UI (`web/app`), swap WebUSB for a local native helper.
 Done when: the laptop shows N windows, each with the phone app's screens, each driving its own adapter.
 
 ## Step 3: limits to plan around
+
+See [WINDOWS-PERFORMANCE.md](WINDOWS-PERFORMANCE.md) for live Ryzen 7 5800H CPU measurements, 10 Gbps hub bandwidth math, and GPU/optimization notes.
 
 - **USB bandwidth.** Each adapter at 40 MS/s is a large, steady stream. Spread adapters over different USB
   controllers (both sides of the laptop, a USB-C port), not one hub. Step 1's test says how many fit.
