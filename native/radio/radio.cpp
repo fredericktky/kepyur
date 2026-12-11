@@ -14,8 +14,12 @@
 #include "stream88xx.h"
 #include "stream_cu.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 namespace kp {
 
@@ -24,6 +28,22 @@ int64_t now_ms() {
       .count();
 }
 
+#ifdef _WIN32
+double thread_cpu_s() {
+  FILETIME c, e, k, u;
+  if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0;
+  const auto s = [](const FILETIME &f) { return ((uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime) * 1e-7; };
+  return s(k) + s(u);
+}
+
+// nice -20..19 as Windows thread priorities: below 0 above normal, -10 or below highest, above 0 below normal
+void boost_thread(const char *what, int nice) {
+  const int p = nice <= -10 ? THREAD_PRIORITY_HIGHEST : nice < 0 ? THREAD_PRIORITY_ABOVE_NORMAL
+              : nice > 0 ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL;
+  const bool ok = SetThreadPriority(GetCurrentThread(), p);
+  KP_LOGI("radio: %s thread %lu nice %d (priority %d): %s", what, GetCurrentThreadId(), nice, p, ok ? "ok" : "refused");
+}
+#else
 double thread_cpu_s() {
   timespec ts{};
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -35,6 +55,7 @@ void boost_thread(const char *what, int nice) {
   const int rc = setpriority(PRIO_PROCESS, tid, nice);
   KP_LOGI("radio: %s thread %d nice %d: %s", what, tid, nice, rc == 0 ? "ok" : "refused");
 }
+#endif
 
 namespace {
 constexpr double kStep = 20e6;  // analog scan: a hump up to ~13 MHz wide is fully inside some step's span

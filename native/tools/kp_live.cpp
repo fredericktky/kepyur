@@ -4,6 +4,8 @@
 //   kp_live --watch 5769 [--kind analog|hdz]  watch one frequency (MHz) as that system (default analog), whether
 //                                           or not anything is there
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
+//   kp_live --usb3                          switch an 8812BU that came up at USB 2 to USB 3 and exit (it
+//                                           re-enumerates: wait a few seconds before opening it)
 //   ... --antennas 2|best                   both of the adapter's antennas: combined, or the better one at a
 //                                           time (default 1: antenna A)
 //   ... --stop-after S                      end the scan after S seconds (watch what it found, else idle)
@@ -28,11 +30,51 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+#include <libusb.h>
+
 #include "log.h"
 #include "radio.h"
+#include "session.h"
+#include "usbmode.h"
 
 using namespace kp;
 static std::atomic<bool> g_stop{false};
+
+// --usb3: the first 8812BU found, switched to USB 3 if it is at USB 2 (as the web version's usb3 command).
+// Prints wifi-sdr's result name: Requested (it re-enumerates now), NotNeeded, NotFound, or a failure.
+static int usb3_switch() {
+  libusb_context *ctx = nullptr;
+  if (libusb_init(&ctx) != 0) return std::printf("Failed: libusb_init\n"), 1;
+  libusb_device **list = nullptr;
+  const ssize_t n = libusb_get_device_list(ctx, &list);
+  int bus = -1, speed = 0;
+  std::string port;
+  for (ssize_t i = 0; i < n; i++) {
+    libusb_device_descriptor dd{};
+    if (libusb_get_device_descriptor(list[i], &dd) == 0 &&
+        wsdr::realtek_pid(dd.idVendor, dd.idProduct) == wsdr::kPid8812bu) {
+      bus = libusb_get_bus_number(list[i]);
+      uint8_t ports[8];
+      const int np = libusb_get_port_numbers(list[i], ports, 8);
+      for (int k = 0; k < np; k++) port += (k ? "." : "") + std::to_string(ports[k]);
+      speed = libusb_get_device_speed(list[i]);
+      break;
+    }
+  }
+  if (list) libusb_free_device_list(list, 1);
+  libusb_exit(ctx);
+  if (bus < 0) return std::printf("NotFound\n"), 2;
+  if (speed >= LIBUSB_SPEED_SUPER) return std::printf("NotNeeded\n"), 0;
+  std::string detail;
+  const auto r = wsdr::request_usb3(wsdr::kPid8812bu, bus, port, &detail);
+  std::printf("%s%s\n", wsdr::usb3_switch_name(r), detail.empty() ? "" : (": " + detail).c_str());
+  return r == wsdr::Usb3Switch::Requested ? 0 : 1;
+}
 
 int main(int argc, char **argv) {
   std::string mode = "scan";
@@ -70,15 +112,21 @@ int main(int argc, char **argv) {
     }
     else if (k == "--record" && i + 2 < argc) { rec_secs = std::atof(argv[++i]); rec_prefix = argv[++i]; }
     else if (k == "-v") set_log_debug(true);
+    else if (k == "--usb3") return usb3_switch();
     else {
       std::fprintf(stderr, "usage: kp_live [--scan [analog|hdz|both] [--stop-after SECONDS] | --watch MHZ [--kind analog|hdz] [--retune SECONDS MHZ] | --test RATE_SEL "
                            "SECONDS] [--antennas 1|2|best] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [--strips [ROWS]] [-v]\n");
       return 2;
     }
   }
+#ifdef _WIN32
+  _setmode(_fileno(stdout), _O_BINARY);  // --frames: raw pictures, never text-mode newlines
+#endif
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
+#ifdef SIGPIPE
   std::signal(SIGPIPE, [](int) { g_stop = true; });
+#endif
   std::vector<uint8_t> pic;  // as a screen that draws only the lines a frame says are new (Frame::y0, y1)
   std::map<std::pair<int, int>, long> written;  // --frames: the pictures written, by size (said at the end)
   Radio radio([&](const Frame &f) {
